@@ -5993,6 +5993,9 @@ mod blend_tests {
     #[test]
     fn write_masks_decode_to_what_the_probe_serialized() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/pso_probe/out_h90");
+        if !dir.join("base_packet.bin").exists() {
+            return;
+        }
         let masks = |name: &str| -> [u8; 8] {
             let p = std::fs::read(dir.join(format!("{name}_packet.bin"))).unwrap_or_else(|e| panic!("{name}: {e}"));
             let d = super::decode_blend(&p).unwrap_or_else(|e| panic!("{name}: {e}"));
