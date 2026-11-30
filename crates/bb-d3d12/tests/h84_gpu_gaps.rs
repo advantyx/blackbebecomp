@@ -5,6 +5,8 @@ use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+static DETECTOR: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn device() -> Option<ID3D12Device> {
     let mut dev: Option<ID3D12Device> = None;
     unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev) }.ok()?;
@@ -70,6 +72,7 @@ fn part(text: &str, name: &str) -> (u64, f64, u64, f64) {
 
 #[test]
 fn gaps_match_the_sleeps() {
+    let _one = DETECTOR.lock().unwrap_or_else(|e| e.into_inner());
     let Some(dev) = device() else {
         println!("skipped: no device");
         return;
@@ -115,6 +118,7 @@ fn gaps_match_the_sleeps() {
 
 #[test]
 fn cost_per_submission() {
+    let _one = DETECTOR.lock().unwrap_or_else(|e| e.into_inner());
     let Some(dev) = device() else {
         println!("skipped: no device");
         return;
