@@ -1,6 +1,6 @@
 
 use std::sync::OnceLock;
-use windows::Win32::Graphics::Direct3D::Dxc::{CLSID_DxcCompiler, DxcBuffer, DxcCreateInstance, IDxcBlob, IDxcCompiler3, IDxcResult};
+use windows::Win32::Graphics::Direct3D::Dxc::{CLSID_DxcCompiler, DxcBuffer, IDxcBlob, IDxcCompiler3, IDxcResult};
 use windows::core::{HSTRING, Interface, PCWSTR};
 
 const SDK: &str = r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64";
@@ -449,12 +449,39 @@ fn compile_bounded(source: &str, profile: &str, file: Option<std::path::PathBuf>
     }
 }
 
+fn create_instance() -> Result<IDxcCompiler3, String> {
+    use std::ffi::c_void;
+    use windows::core::{GUID, HRESULT};
+    type Create = unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
+    static F: OnceLock<usize> = OnceLock::new();
+    let f = *F.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+        let name: Vec<u16> = "dxcompiler.dll".encode_utf16().chain([0]).collect();
+        unsafe {
+            let m = GetModuleHandleW(name.as_ptr());
+            if m.is_null() {
+                return 0;
+            }
+            GetProcAddress(m, c"DxcCreateInstance".as_ptr().cast()).map_or(0, |f| f as usize)
+        }
+    });
+    if f == 0 {
+        return Err("DxcCreateInstance was not found in the loaded dxcompiler.dll".to_owned());
+    }
+    let mut out = std::ptr::null_mut();
+    let hr = unsafe { std::mem::transmute::<usize, Create>(f)(&CLSID_DxcCompiler, &IDxcCompiler3::IID, &mut out) };
+    if hr.is_err() || out.is_null() {
+        return Err(format!("DxcCreateInstance: {hr:?}"));
+    }
+    Ok(unsafe { IDxcCompiler3::from_raw(out) })
+}
+
 fn compile_now(source: &str, profile: &str) -> Result<Vec<u8>, String> {
     load()?;
     unsafe {
         let compiler: IDxcCompiler3 = match ownheap::create() {
             Some(c) => c?,
-            None => DxcCreateInstance(&CLSID_DxcCompiler).map_err(|e| format!("DxcCreateInstance: {e}"))?,
+            None => create_instance()?,
         };
         let args: Vec<HSTRING> = ["-E", "main", "-T", profile, "-O3", "-HV", "2021"].iter().map(|a| HSTRING::from(*a)).collect();
         let argp: Vec<PCWSTR> = args.iter().map(|a| PCWSTR(a.as_ptr())).collect();
