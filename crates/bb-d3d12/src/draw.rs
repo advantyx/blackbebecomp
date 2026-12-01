@@ -2143,6 +2143,7 @@ impl Pipeline {
         };
         let r: windows::core::Result<ID3D12PipelineState> = {
             let _t = crate::timing::timed(crate::timing::DRIVER);
+            let _job = crate::diagnose::driver_job("graphics pipeline", &[("vs", &self.vs_dxil), ("ps", &self.ps_dxil), ("gs", gs.as_deref().unwrap_or(&[]))]);
             unsafe { crate::device::state(device).pc.CreateGraphicsPipelineState(&desc) }
         };
         drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));
@@ -2210,7 +2211,10 @@ impl Pipeline {
                 return None;
             }
         };
-        match unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(&desc) } {
+        let job = crate::diagnose::driver_job("mesh pipeline", &[("ms", &self.vs_dxil), ("ps", &self.ps_dxil)]);
+        let made = unsafe { dev2.CreatePipelineState::<ID3D12PipelineState>(&desc) };
+        drop(job);
+        match made {
             Ok(p) => Some(p),
             Err(e) => {
                 static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -4305,6 +4309,7 @@ impl ComputePipeline {
         };
         let r: windows::core::Result<ID3D12PipelineState> = {
             let _t = crate::timing::timed(crate::timing::DRIVER);
+            let _job = crate::diagnose::driver_job("compute pipeline", &[("cs", &self.dxil)]);
             unsafe { crate::device::state(device).pc.CreateComputePipelineState(&desc) }
         };
         drop(std::mem::ManuallyDrop::into_inner(desc.pRootSignature));

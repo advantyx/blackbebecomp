@@ -49,6 +49,29 @@ unsafe extern "system" fn message(_category: D3D12_MESSAGE_CATEGORY, severity: D
     eprintln!("d3d12 debug layer {kind} {}: {t}", id.0);
 }
 
+static JOBS: std::sync::Mutex<Vec<(u64, String)>> = std::sync::Mutex::new(Vec::new());
+static JOB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub struct DriverJob(u64);
+
+pub fn driver_job(kind: &str, shaders: &[(&str, &[u8])]) -> DriverJob {
+    let fnv = |b: &[u8]| b.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, x| (h ^ *x as u64).wrapping_mul(0x100_0000_01b3));
+    let parts: Vec<String> = shaders.iter().filter(|(_, b)| !b.is_empty()).map(|(n, b)| format!("{n} of {} bytes (FNV-1a {:016x})", b.len(), fnv(b))).collect();
+    let id = JOB.fetch_add(1, Relaxed);
+    JOBS.lock().unwrap().push((id, format!("{kind}: {}", parts.join(", "))));
+    DriverJob(id)
+}
+
+impl Drop for DriverJob {
+    fn drop(&mut self) {
+        JOBS.lock().unwrap().retain(|(id, _)| *id != self.0);
+    }
+}
+
+pub fn driver_jobs() -> Vec<String> {
+    JOBS.try_lock().map(|j| j.iter().map(|(_, what)| what.clone()).collect()).unwrap_or_default()
+}
+
 pub fn after_device(device: &ID3D12Device) {
     if !on("BLACKBEBE_D3D12_DEBUG") {
         return;
@@ -235,5 +258,22 @@ pub fn removed_after(site: &str) {
     let reason = unsafe { crate::device::state(d).pc.GetDeviceRemovedReason() };
     if reason.is_err() && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
         crate::warn(format_args!("the PC device was first seen removed right after: {site} (thread {:?}): {reason:?}", std::thread::current().name()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn driver_jobs_are_listed_from_start_to_end() {
+        let one = super::driver_job("test pipeline one", &[("cs", &[1, 2, 3]), ("ps", &[])]);
+        let two = super::driver_job("test pipeline two", &[("vs", &[9])]);
+        let listed = super::driver_jobs();
+        assert!(listed.contains(&"test pipeline one: cs of 3 bytes (FNV-1a d0aa6218672cf5ab)".to_owned()), "{listed:?}");
+        assert!(listed.contains(&"test pipeline two: vs of 1 bytes (FNV-1a af63c44c8601c3c4)".to_owned()), "{listed:?}");
+        drop(one);
+        let listed = super::driver_jobs();
+        assert!(!listed.iter().any(|j| j.starts_with("test pipeline one")) && listed.iter().any(|j| j.starts_with("test pipeline two")), "{listed:?}");
+        drop(two);
+        assert!(!super::driver_jobs().iter().any(|j| j.starts_with("test pipeline")));
     }
 }

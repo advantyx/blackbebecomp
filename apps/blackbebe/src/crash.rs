@@ -99,6 +99,9 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         let context = unsafe { &*(*info).ContextRecord };
         let frames: Vec<String> = stack(context).into_iter().map(place).collect();
         eprintln!("Blackbebe:   called from {}", frames.join(" <- "));
+        for job in bb_d3d12::diagnose::driver_jobs() {
+            eprintln!("Blackbebe:   the PC driver was making a {job}");
+        }
         if code == 0xC000_0005 {
             eprintln!("Blackbebe:   {}", bb_xmem::physical::history_of(record.ExceptionInformation[1]));
         }
