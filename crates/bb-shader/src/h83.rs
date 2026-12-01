@@ -5,6 +5,11 @@ use crate::decode::{Format, Instr, Operand};
 use std::rc::Rc;
 
 const WALK: usize = 20_000;
+const KEPT: usize = 4096;
+
+const SCC_WRITERS: [&str; 22] = [
+    "S_AND_", "S_OR_", "S_XOR_", "S_ANDN2_", "S_ORN2_", "S_NAND_", "S_NOR_", "S_XNOR_", "S_NOT_", "S_LSHL_B", "S_LSHR_B", "S_ASHR_I", "S_BFE_", "S_ADD_U32", "S_SUB_U32", "S_ADD_I32", "S_SUB_I32", "S_ADDC_U32", "S_SUBB_U32", "S_MIN_", "S_MAX_", "S_CMPK_",
+];
 
 #[derive(Clone)]
 pub(super) struct Site {
@@ -13,12 +18,91 @@ pub(super) struct Site {
     at: usize,
     live: Rc<Vec<u128>>,
     targets: Rc<Vec<bool>>,
+    memo: Rc<Memo>,
+}
+
+#[derive(Default)]
+struct Fact {
+    reads: std::cell::OnceCell<Vec<u32>>,
+    writes: std::cell::OnceCell<Option<Vec<u32>>>,
+    kills: std::cell::OnceCell<Vec<u32>>,
+    name: std::cell::OnceCell<(bool, bool, bool)>,
+}
+
+impl Fact {
+    fn reads(&self, i: &Instr, wave32: bool) -> &[u32] {
+        self.reads.get_or_init(|| {
+            let mut reads = h59::reads(i, wave32);
+            if matches!(i.format, Format::Vop1 | Format::Vop2 | Format::Vopc) && matches!(i.bits(8, 0), 233 | 234 | 250) {
+                let x = i.words.get(1).copied().unwrap_or(0) & 0xff;
+                reads.retain(|r| *r != x.min(105));
+            }
+            reads
+        })
+    }
+
+    fn writes(&self, i: &Instr) -> Option<&[u32]> {
+        self.writes.get_or_init(|| h59::writes(i)).as_deref()
+    }
+
+    fn kills(&self, i: &Instr, wave32: bool) -> &[u32] {
+        self.kills.get_or_init(|| h59::kills(i, wave32))
+    }
+
+    fn name(&self, i: &Instr) -> (bool, bool, bool) {
+        *self.name.get_or_init(|| {
+            let n = i.name;
+            let away = n.starts_with("S_CBRANCH") || n.contains("SETPC") || n.contains("SWAPPC") || n.contains("MOVREL");
+            let exec = n.contains("SAVEEXEC") || n.contains("WREXEC") || n.contains("SETREG");
+            let writes_scc = i.format == Format::Sopc || (SCC_WRITERS.iter().any(|p| n.starts_with(p)) && !n.contains("SAVEEXEC") && !n.contains("WREXEC"));
+            (away, exec, writes_scc)
+        })
+    }
+}
+
+type Asked = (usize, usize, usize, [V; 128]);
+
+struct Memo {
+    modes: [std::cell::OnceCell<Vec<Fact>>; 8],
+    len: usize,
+    walks: std::cell::RefCell<(Option<Rc<Vec<u128>>>, std::collections::HashMap<Asked, bool>)>,
+}
+
+impl Memo {
+    fn new(len: usize) -> Memo {
+        Memo { modes: Default::default(), len, walks: Default::default() }
+    }
+
+    fn mode(wave32: bool) -> usize {
+        wave32 as usize | (h59::w32() as usize) << 1 | (h59::precise() as usize) << 2
+    }
+
+    fn fact(&self, k: usize, wave32: bool) -> &Fact {
+        &self.modes[Self::mode(wave32)].get_or_init(|| (0..self.len).map(|_| Fact::default()).collect())[k]
+    }
+
+    fn answer(&self, live: &Rc<Vec<u128>>, asked: &Asked) -> Option<bool> {
+        let w = self.walks.borrow();
+        if w.0.as_ref().is_some_and(|l| Rc::ptr_eq(l, live)) { w.1.get(asked).copied() } else { None }
+    }
+
+    fn keep(&self, live: &Rc<Vec<u128>>, asked: Asked, answer: bool) {
+        let mut w = self.walks.borrow_mut();
+        if !w.0.as_ref().is_some_and(|l| Rc::ptr_eq(l, live)) {
+            *w = (Some(live.clone()), Default::default());
+        }
+        if w.1.len() < KEPT {
+            w.1.insert(asked, answer);
+        }
+    }
 }
 
 thread_local! {
     static OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static CODE: std::cell::RefCell<Option<(u64, Rc<Vec<Instr>>, Rc<At>, Rc<Vec<bool>>)>> = const { std::cell::RefCell::new(None) };
+    static CODE: std::cell::RefCell<Option<(u64, Rc<Vec<Instr>>, Rc<At>, Rc<Vec<bool>>, Rc<Memo>)>> = const { std::cell::RefCell::new(None) };
+    #[cfg(test)]
+    static KEPT_ANSWERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 fn env_off() -> bool {
@@ -183,6 +267,21 @@ fn dead(site: &Site, s: &[S], n: usize, wave32: bool) -> bool {
         }
     }
     val[n] = V::T;
+    if debug().is_some() {
+        return walk(site, val, n, wave32);
+    }
+    let asked = (site.at, n, Memo::mode(wave32), val);
+    if let Some(answer) = site.memo.answer(&site.live, &asked) {
+        #[cfg(test)]
+        KEPT_ANSWERS.with(|k| k.set(k.get() + 1));
+        return answer;
+    }
+    let answer = walk(site, val, n, wave32);
+    site.memo.keep(&site.live, asked, answer);
+    answer
+}
+
+fn walk(site: &Site, val: [V; 128], n: usize, wave32: bool) -> bool {
     let mut todo = vec![St { k: site.at, val, scc: V::U }];
     let mut steps = 0usize;
     let mut seen: std::collections::HashSet<(usize, [V; 128], V)> = std::collections::HashSet::new();
@@ -203,8 +302,9 @@ fn dead(site: &Site, s: &[S], n: usize, wave32: bool) -> bool {
                 break;
             }
             let Some(i) = site.code.get(st.k) else { return false };
-            let before = (st.tainted(), st.scc);
-            let r = step(site, &mut st, i, wave32);
+            let before = (t, st.scc);
+            let fact = site.memo.fact(st.k, wave32);
+            let r = step(site, &mut st, i, fact, wave32);
             if debug().is_some_and(|v| *v == format!("s{n}")) && (st.tainted(), st.scc) != before {
                 eprintln!("  +{:#x} {}: taint {:x} scc {:?}", i.at, i.name, st.tainted(), st.scc);
             }
@@ -242,13 +342,9 @@ enum Step {
     Refuse,
 }
 
-fn step(site: &Site, st: &mut St, i: &Instr, wave32: bool) -> Step {
+fn step(site: &Site, st: &mut St, i: &Instr, fact: &Fact, wave32: bool) -> Step {
     let n = i.name;
-    let mut reads = h59::reads(i, wave32);
-    if matches!(i.format, Format::Vop1 | Format::Vop2 | Format::Vopc) && matches!(i.bits(8, 0), 233 | 234 | 250) {
-        let x = i.words.get(1).copied().unwrap_or(0) & 0xff;
-        reads.retain(|r| *r != x.min(105));
-    }
+    let reads = fact.reads(i, wave32);
     let tainted_read = reads.iter().any(|&r| (r < 128 && st.val[r as usize] == V::T) || (r == SCC && st.scc == V::T));
     match n {
         "S_ENDPGM" | "S_ENDPGM_SAVED" | "S_ENDPGM_ORDERED_PS_DONE" | "S_CODE_END" => return Step::End,
@@ -276,7 +372,7 @@ fn step(site: &Site, st: &mut St, i: &Instr, wave32: bool) -> Step {
                 None => Step::Both(j),
             };
         }
-        _ if n.starts_with("S_CBRANCH") || n.contains("SETPC") || n.contains("SWAPPC") || n.contains("MOVREL") => return Step::Refuse,
+        _ if fact.name(i).0 => return Step::Refuse,
         _ => {}
     }
     let salu = matches!(i.format, Format::Sop1 | Format::Sop2 | Format::Sopk | Format::Sopc);
@@ -301,7 +397,7 @@ fn step(site: &Site, st: &mut St, i: &Instr, wave32: bool) -> Step {
         if tainted_read {
             return Step::Refuse;
         }
-        let Some(mut w) = h59::writes(i) else {
+        let Some(w) = fact.writes(i) else {
             for v in st.val.iter_mut() {
                 if *v != V::T {
                     *v = V::U;
@@ -309,23 +405,22 @@ fn step(site: &Site, st: &mut St, i: &Instr, wave32: bool) -> Step {
             }
             return Step::Next;
         };
-        match i.format {
-            Format::Vopc => w.extend([106, 107]),
-            Format::Vop3a if i.op < 256 => w.extend([i.bits(7, 0), i.bits(7, 0) + 1]),
-            _ => {}
-        }
-        for r in w {
+        let more: [Option<u32>; 2] = match i.format {
+            Format::Vopc => [Some(106), Some(107)],
+            Format::Vop3a if i.op < 256 => [Some(i.bits(7, 0)), Some(i.bits(7, 0) + 1)],
+            _ => [None, None],
+        };
+        for r in w.iter().copied().chain(more.into_iter().flatten()) {
             if r < 128 && st.val[r as usize] != V::T {
                 st.val[r as usize] = V::U;
             }
         }
-        let mut full = h59::kills(i, wave32);
-        match (i.format, n) {
-            (Format::Vop1, "V_READFIRSTLANE_B32") => full.push(i.bits(24, 17)),
-            (Format::Vop3a, "V_READLANE_B32") => full.push(i.bits(7, 0)),
-            _ => {}
-        }
-        for r in full {
+        let last = match (i.format, n) {
+            (Format::Vop1, "V_READFIRSTLANE_B32") => Some(i.bits(24, 17)),
+            (Format::Vop3a, "V_READLANE_B32") => Some(i.bits(7, 0)),
+            _ => None,
+        };
+        for r in fact.kills(i, wave32).iter().copied().chain(last) {
             if r < 128 {
                 st.val[r as usize] = V::U;
             }
@@ -388,15 +483,15 @@ fn step(site: &Site, st: &mut St, i: &Instr, wave32: bool) -> Step {
         }
         return Step::Next;
     }
-    if n.contains("SAVEEXEC") || n.contains("WREXEC") || n.contains("SETREG") {
+    if fact.name(i).1 {
         if tainted_read {
             return Step::Refuse;
         }
     }
     let v = if tainted_read { V::T } else { V::U };
-    let Some(w) = h59::writes(i) else { return Step::Refuse };
-    let full = h59::kills(i, wave32);
-    for r in w {
+    let Some(w) = fact.writes(i) else { return Step::Refuse };
+    let full = fact.kills(i, wave32);
+    for &r in w {
         if r == SCC {
             continue;
         }
@@ -409,10 +504,7 @@ fn step(site: &Site, st: &mut St, i: &Instr, wave32: bool) -> Step {
             return Step::Refuse;
         }
     }
-    const SCC_WRITERS: [&str; 22] = [
-        "S_AND_", "S_OR_", "S_XOR_", "S_ANDN2_", "S_ORN2_", "S_NAND_", "S_NOR_", "S_XNOR_", "S_NOT_", "S_LSHL_B", "S_LSHR_B", "S_ASHR_I", "S_BFE_", "S_ADD_U32", "S_SUB_U32", "S_ADD_I32", "S_SUB_I32", "S_ADDC_U32", "S_SUBB_U32", "S_MIN_", "S_MAX_", "S_CMPK_",
-    ];
-    let writes_scc = i.format == Format::Sopc || (SCC_WRITERS.iter().any(|p| n.starts_with(p)) && !n.contains("SAVEEXEC") && !n.contains("WREXEC"));
+    let writes_scc = fact.name(i).2;
     st.scc = if tainted_read || (st.scc == V::T && !writes_scc) { V::T } else { V::U };
     Step::Next
 }
@@ -423,10 +515,10 @@ impl Tx {
             return;
         }
         let (key, live) = self.h77_table(code, index);
-        let (code, index, targets) = CODE.with(|c| {
+        let (code, index, targets, memo) = CODE.with(|c| {
             let mut c = c.borrow_mut();
             match &*c {
-                Some((k, code, index, targets)) if *k == key => (code.clone(), index.clone(), targets.clone()),
+                Some((k, code, index, targets, memo)) if *k == key => (code.clone(), index.clone(), targets.clone(), memo.clone()),
                 _ => {
                     let mut targets = vec![false; code.len() + 1];
                     for i in code.iter().filter(|i| super::is_branch(i.name)) {
@@ -437,12 +529,13 @@ impl Tx {
                     let targets = Rc::new(targets);
                     let code = Rc::new(code.to_vec());
                     let index = Rc::new(index.clone());
-                    *c = Some((key, code.clone(), index.clone(), targets.clone()));
-                    (code, index, targets)
+                    let memo = Rc::new(Memo::new(code.len()));
+                    *c = Some((key, code.clone(), index.clone(), targets.clone(), memo.clone()));
+                    (code, index, targets, memo)
                 }
             }
         });
-        self.h77.h83 = Some(Site { code, index, at, live, targets });
+        self.h77.h83 = Some(Site { code, index, at, live, targets, memo });
     }
 
     pub(super) fn h83_carried(&mut self, n: usize, first: &[S], other: &[S]) -> bool {
@@ -630,6 +723,89 @@ mod tests {
         let _ = super::h114_without(|| ps(&w));
         let e = ps(&mask_shape(&[0x7E000241])).err().unwrap();
         assert!(e.contains(" holds "), "{e}");
+    }
+
+    #[test]
+    fn a_kept_answer_is_the_walks_answer() {
+        use std::rc::Rc;
+        let w = shape(ELSE0, &MASKED);
+        let bytes: Vec<u8> = w.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let code = crate::decode::decode(&bytes).unwrap();
+        let index: super::At = code.iter().enumerate().map(|(k, i)| (i.at, k)).collect();
+        let mut targets = vec![false; code.len() + 1];
+        for i in code.iter().filter(|i| crate::translate::is_branch(i.name)) {
+            if let Some(t) = super::branch_target(&index, i) {
+                targets[t] = true;
+            }
+        }
+        let (code, index, targets) = (Rc::new(code), Rc::new(index), Rc::new(targets));
+        let live = Rc::new(vec![u128::MAX; code.len() + 1]);
+        let memo = Rc::new(super::Memo::new(code.len()));
+        let mut ways = vec![vec![super::S::Value; 128], vec![super::S::Value; 128]];
+        ways[1][20] = super::S::Const(0);
+        ways[1][65] = super::S::Const(0);
+        let (mut dead, mut seen) = (0, 0);
+        for at in 0..code.len() {
+            let site = super::Site { code: code.clone(), index: index.clone(), at, live: live.clone(), targets: targets.clone(), memo: memo.clone() };
+            for way in &ways {
+                for n in [11usize, 20, 22, 65, 106] {
+                    let mut val = [super::V::U; 128];
+                    for (r, x) in way.iter().enumerate() {
+                        if let super::S::Const(c) = x {
+                            val[r] = super::V::K(*c);
+                        }
+                    }
+                    val[n] = super::V::T;
+                    let plain = super::walk(&site, val, n, true);
+                    let first = super::dead(&site, way, n, true);
+                    let kept = super::KEPT_ANSWERS.with(|k| k.get());
+                    let again = super::dead(&site, way, n, true);
+                    assert_eq!(super::KEPT_ANSWERS.with(|k| k.get()), kept + 1, "the second question was answered from what was kept");
+                    assert_eq!((first, again), (plain, plain), "s{n} from instruction {at}");
+                    if plain { dead += 1 } else { seen += 1 }
+                }
+            }
+        }
+        assert!(dead > 0 && seen > 0, "both answers occur: {dead} dead, {seen} seen");
+        let other = Rc::new(vec![u128::MAX; code.len() + 1]);
+        let site = super::Site { code: code.clone(), index, at: 0, live: other, targets, memo };
+        let kept = super::KEPT_ANSWERS.with(|k| k.get());
+        let _ = super::dead(&site, &ways[0], 11, true);
+        assert_eq!(super::KEPT_ANSWERS.with(|k| k.get()), kept, "another liveness table starts from nothing kept");
+    }
+
+    #[test]
+    fn kept_facts_are_what_h59_says_in_each_mode() {
+        use crate::translate::h59;
+        use crate::decode::Format;
+        let mut w = shape(ELSE0, &MASKED);
+        w.extend([0x060402F9, 0x00000603, 0x7E0002F9, 0x00000604, 0x7E0002FA, 0x000000FF]);
+        let bytes: Vec<u8> = w.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let code = crate::decode::decode(&bytes).unwrap();
+        let memo = super::Memo::new(code.len());
+        let check = |wave32: bool| {
+            for (k, i) in code.iter().enumerate() {
+                let mut reads = h59::reads(i, wave32);
+                if matches!(i.format, Format::Vop1 | Format::Vop2 | Format::Vopc) && matches!(i.bits(8, 0), 233 | 234 | 250) {
+                    let x = i.words.get(1).copied().unwrap_or(0) & 0xff;
+                    reads.retain(|r| *r != x.min(105));
+                }
+                for _ in 0..2 {
+                    let f = memo.fact(k, wave32);
+                    assert_eq!(f.reads(i, wave32), reads, "+{:#x} {} reads", i.at, i.name);
+                    assert_eq!(f.writes(i).map(|w| w.to_vec()), h59::writes(i), "+{:#x} {} writes", i.at, i.name);
+                    assert_eq!(f.kills(i, wave32), h59::kills(i, wave32), "+{:#x} {} kills", i.at, i.name);
+                }
+            }
+        };
+        for wave32 in [false, true] {
+            check(wave32);
+            h59::with_precise(|| check(wave32));
+        }
+        let plain = memo.fact(0, true) as *const super::Fact;
+        let precise = h59::with_precise(|| memo.fact(0, true) as *const super::Fact);
+        assert_ne!(plain, precise, "each mode keeps its own facts");
+        assert_ne!(plain, memo.fact(0, false) as *const super::Fact);
     }
 
     #[test]

@@ -756,6 +756,10 @@ pub(super) fn precise() -> bool {
     PRECISE.with(|p| p.get())
 }
 
+pub(super) fn w32() -> bool {
+    W32.with(|w| w.get())
+}
+
 pub(super) fn with_precise<T>(f: impl FnOnce() -> T) -> T {
     let old = PRECISE.with(|p| p.replace(true));
     let r = f();
