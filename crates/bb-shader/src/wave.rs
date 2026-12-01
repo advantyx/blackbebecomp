@@ -750,6 +750,11 @@ impl Tx {
             return Ok(());
         }
         self.line(format!("uint4 {t} = WaveActiveBallot(bb_ex);"));
+        if self.stage == Stage::Pixel {
+            self.line(format!("uint {t}_lane = {t}.x != 0u ? firstbitlow({t}.x) : ({t}.y != 0u ? 32u + firstbitlow({t}.y) : 0u);"));
+            self.line(format!("s{d} = ({t}.x | {t}.y) != 0u ? WaveActiveBitOr(WaveGetLaneIndex() == {t}_lane ? {x} : 0u) : WaveReadLaneAt({x}, 0u);"));
+            return Ok(());
+        }
         self.line(format!("s{d} = WaveReadLaneAt({x}, {t}.x != 0u ? firstbitlow({t}.x) : ({t}.y != 0u ? 32u + firstbitlow({t}.y) : 0u));"));
         Ok(())
     }
@@ -1155,6 +1160,17 @@ mod tests {
         assert!(h.contains("if ((bb_gidx % 32u) == (2u % 32u)) v3 = bb_user(1);") && h.contains("s7 = WaveReadLaneAt(v3, bb_pcl(bb_user(2) & 31u));"), "{h}");
         compiles("lanes", &h, "cs_6_6");
         assert!(pixel(&w).is_err());
+    }
+
+    #[test]
+    fn a_pixel_shaders_first_lane_read_ors_the_one_lane() {
+        let w = [0x7e0c0500, 0x7e020206, 0xbf810000];
+        let h = pixel(&w).unwrap();
+        assert!(h.contains("uint4 t0 = WaveActiveBallot(bb_ex);"), "{h}");
+        assert!(h.contains("uint t0_lane = t0.x != 0u ? firstbitlow(t0.x) : (t0.y != 0u ? 32u + firstbitlow(t0.y) : 0u);"), "{h}");
+        assert!(h.contains("s6 = (t0.x | t0.y) != 0u ? WaveActiveBitOr(WaveGetLaneIndex() == t0_lane ? v0 : 0u) : WaveReadLaneAt(v0, 0u);"), "{h}");
+        assert!(!h.contains("WaveReadLaneAt(v0, t0"), "{h}");
+        compiles("pixel_first_lane", &h, "ps_6_6");
     }
 
     #[test]
