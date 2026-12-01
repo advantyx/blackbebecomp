@@ -57,6 +57,42 @@ pub fn after_device(device: &ID3D12Device) {
         let mut cookie = 0u32;
         let r = unsafe { q.RegisterMessageCallback(Some(message), D3D12_MESSAGE_CALLBACK_FLAG_NONE, std::ptr::null_mut(), &mut cookie) };
         crate::warn(format_args!("debug layer messages {}", if r.is_ok() { "printed" } else { "not available" }));
+    } else if let Ok(q) = device.cast::<ID3D12InfoQueue>() {
+        *STORED.lock().unwrap() = Some(Stored(q));
+        POLLED.store(true, Relaxed);
+        crate::warn(format_args!("debug layer messages printed once a frame (this Windows has no message callback)"));
+    } else {
+        crate::warn(format_args!("debug layer messages not available: the debug layer is not on this device"));
+    }
+}
+
+struct Stored(ID3D12InfoQueue);
+
+unsafe impl Send for Stored {}
+
+static POLLED: AtomicBool = AtomicBool::new(false);
+static STORED: std::sync::Mutex<Option<Stored>> = std::sync::Mutex::new(None);
+
+pub fn stored_messages() {
+    if !POLLED.load(Relaxed) {
+        return;
+    }
+    let g = STORED.lock().unwrap();
+    let Some(q) = g.as_ref() else { return };
+    unsafe {
+        for i in 0..q.0.GetNumStoredMessages() {
+            let mut len = 0usize;
+            let _ = q.0.GetMessage(i, None, &mut len);
+            if len < std::mem::size_of::<D3D12_MESSAGE>() {
+                continue;
+            }
+            let mut room = vec![0u64; len.div_ceil(8)];
+            let m = room.as_mut_ptr() as *mut D3D12_MESSAGE;
+            if q.0.GetMessage(i, Some(m), &mut len).is_ok() {
+                message((*m).Category, (*m).Severity, (*m).ID, PCSTR((*m).pDescription), std::ptr::null_mut());
+            }
+        }
+        q.0.ClearStoredMessages();
     }
 }
 

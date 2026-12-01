@@ -230,6 +230,7 @@ fn show(queue: &ID3D12CommandQueue, source: Option<ID3D12Resource>, width: u64, 
     crate::pix::presented(n, crate::framenotes::scene_start());
     crate::rt::presented(n);
     title_fps();
+    crate::diagnose::stored_messages();
     if n <= 3 || n % 300 == 0 {
         crate::trace(format_args!("PresentX: frame {n} shown"));
     }
