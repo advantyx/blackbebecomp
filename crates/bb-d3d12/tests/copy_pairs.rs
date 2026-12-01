@@ -363,6 +363,17 @@ fn run_case(case: &str, debug: bool) -> String {
                     };
                     Ok((closed, removed, bytes))
                 }
+                "self" => {
+                    let depth = matches!(num(p[1]), 19 | 20 | 40 | 45 | 55);
+                    let t = tex(&rig.dev, &tex_desc(num(p[1]), 64, 64, 1, 1, if depth { D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL } else { D3D12_RESOURCE_FLAG_NONE }), D3D12_RESOURCE_STATE_COMMON)?;
+                    let _ = rig.messages();
+                    let (closed, removed) = rig.run(|l| {
+                        l.ResourceBarrier(&[transition(&t, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE), transition(&t, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                        l.CopyResource(&t, &t);
+                        l.ResourceBarrier(&[transition(&t, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON), transition(&t, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+                    });
+                    Ok((closed, removed, "onto-itself".into()))
+                }
                 "t2b" => {
                     let (src, s, g) = source(&rig, p[1], num(p[2]) as u32)?;
                     let f = num(p[3]);
@@ -609,6 +620,20 @@ const LAYER: &[(&str, &str)] = &[
     ("buffer:3:99:p", "way=through-buffer-4096-bytes"),
     ("buffer:3mip:98:w", "way=through-buffer-4096-bytes"),
 ];
+
+#[test]
+fn the_pc_takes_a_copy_of_a_resource_onto_itself_as_an_error() {
+    for case in ["self:28", "self:19"] {
+        let line = child(case, true);
+        if unavailable(&line) {
+            println!("skipped: {line}");
+            return;
+        }
+        println!("{line}");
+        println!("{}", child(case, false));
+        assert!(line.contains("bytes=onto-itself") && !line.contains("messages=0"), "{case}: the debug layer said nothing: {line}");
+    }
+}
 
 #[test]
 fn layer_copies_arrive() {

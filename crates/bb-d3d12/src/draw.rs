@@ -5325,6 +5325,7 @@ pub fn copy_texture_region(list: *mut Header, dst: &CopyLocation, x: u32, y: u32
 }
 
 pub static READ_BACKS: AtomicU64 = AtomicU64::new(0);
+pub static COPIES_ONTO_ITSELF: AtomicU64 = AtomicU64::new(0);
 const READ_BACK_MAX: u64 = 64 << 20;
 
 pub fn copy_resource(list: *mut Header, dst: *mut Header, src: *mut Header, flags: u32) {
@@ -5364,6 +5365,12 @@ pub fn copy_resource(list: *mut Header, dst: *mut Header, src: *mut Header, flag
         pc.fill_texture(src as usize, s);
         GPU_TEXTURES.lock().unwrap().get_or_insert_with(Default::default).insert(dst as usize);
         crate::aliasfill::note_write(dst as usize);
+        if windows::core::Interface::as_raw(&a) == windows::core::Interface::as_raw(&b) {
+            if COPIES_ONTO_ITSELF.fetch_add(1, Relaxed) < 3 {
+                crate::warn(format_args!("CopyResourceX of a resource onto itself (flags {flags:#x}, PC format {}): no PC copy is recorded, the texels stay as they are", formats.0));
+            }
+            return Ok(());
+        }
         crate::list::with_current(s, |l| {
             unsafe {
                 l.ResourceBarrier(&[crate::present::barrier(&a, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE), crate::present::barrier(&b, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
