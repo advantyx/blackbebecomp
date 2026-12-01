@@ -483,6 +483,12 @@ fn compile_now(source: &str, profile: &str) -> Result<Vec<u8>, String> {
 mod tests {
     #[test]
     fn cache_returns_the_same_dxil_only_for_the_same_source() {
+        crate::alone("dxc::tests::cache_counts_alone");
+    }
+
+    #[test]
+    #[ignore = "invoked by the test above in a process of its own: it reads the process-wide counters"]
+    fn cache_counts_alone() {
         let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         use std::sync::atomic::Ordering::Relaxed;
         super::WAIT_FULLY.with(|w| w.set(true));

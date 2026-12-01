@@ -477,6 +477,12 @@ mod tests {
 
     #[test]
     fn the_walk_sums_to_the_working_set_and_names_owners() {
+        crate::alone("wsmap::tests::walk_alone");
+    }
+
+    #[test]
+    #[ignore = "invoked by the test above in a process of its own: it walks the whole working set"]
+    fn walk_alone() {
         use bb_xmem::physical::{XMemAllocatePhysicalPages, XMemMapPhysicalPages};
         use bb_xmem::{MEM_64K_PAGES, XMEM_CPU, XMEM_MAPPABLE, XMemVirtualAlloc};
         use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};

@@ -131,6 +131,14 @@ pub fn export(name: &str) -> Option<usize> {
 }
 
 #[cfg(test)]
+pub(crate) fn alone(test: &str) {
+    let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--ignored", "--exact", test, "--nocapture", "--test-threads=1"]).output().expect("the test binary runs itself");
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && text.contains("1 passed"), "{test} in a process of its own: {}
+{text}", out.status);
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

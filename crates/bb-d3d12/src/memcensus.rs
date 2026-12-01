@@ -106,6 +106,12 @@ pub fn at_frame(n: u64) {
 mod tests {
     #[test]
     fn a_committed_allocation_shows_in_its_size_class() {
+        crate::alone("memcensus::tests::size_class_alone");
+    }
+
+    #[test]
+    #[ignore = "invoked by the test above in a process of its own: it walks the whole address space"]
+    fn size_class_alone() {
         let before = super::walk();
         let v = std::hint::black_box(vec![1u8; 300 << 20]);
         let started = std::time::Instant::now();
