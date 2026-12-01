@@ -680,6 +680,18 @@ fn err<T>(m: String) -> Result<T, Error> {
     Err(Error(m))
 }
 
+fn last_branches_to(code: &[Instr], index: &At, lo: usize, hi: usize) -> Vec<usize> {
+    let mut last = vec![usize::MAX; hi - lo];
+    for b in lo..hi {
+        if is_branch(code[b].name) {
+            if let Some(t) = branch_target(index, &code[b]).filter(|t| (lo..hi).contains(t)) {
+                last[t - lo] = b;
+            }
+        }
+    }
+    last
+}
+
 fn padding_head(code: &[Instr], index: &At, k: usize, t: usize, hi: usize) -> Option<(usize, usize)> {
     let targeted = |j: usize| code.iter().any(|b| is_branch(b.name) && branch_target(index, b) == Some(j));
     for head in k + 1..t {
@@ -3420,6 +3432,7 @@ impl Tx {
     }
 
     fn block(&mut self, code: &[Instr], index: &At, lo: usize, hi: usize) -> Result<Flow, Error> {
+        let mut latches: Option<Vec<usize>> = None;
         let mut k = lo;
         while k < hi {
             self.close_skip(k)?;
@@ -3430,7 +3443,11 @@ impl Tx {
                 k = next;
                 continue;
             }
-            if let Some(latch) = (k..hi).rev().find(|&b| is_branch(code[b].name) && branch_target(index, &code[b]) == Some(k)) {
+            let latch = match k.checked_sub(lo) {
+                Some(d) if hi <= code.len() => Some(latches.get_or_insert_with(|| last_branches_to(code, index, lo, hi))[d]).filter(|&b| b != usize::MAX && b >= k),
+                _ => (k..hi).rev().find(|&b| is_branch(code[b].name) && branch_target(index, &code[b]) == Some(k)),
+            };
+            if let Some(latch) = latch {
                 self.h25_loop(code, index, k, latch);
                 match self.h19_waterfall(code, k, latch) {
                     Ok(Some(next)) => k = next,
@@ -7316,6 +7333,38 @@ pub fn user_layout(meta: &[u8]) -> Vec<(u8, u8)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod loop_head_tests {
+    use super::{branch_target, is_branch, last_branches_to, At};
+
+    #[test]
+    fn the_table_gives_the_scans_latch_in_every_range() {
+        let jump = |op: u32, from: usize, to: usize| 0xBF80_0000 | op << 16 | ((to as i32 - from as i32 - 1) as u16) as u32;
+        let mut w = vec![0xBF80_0000u32; 24];
+        for (op, from, to) in [(2, 5, 2), (4, 9, 2), (5, 7, 12), (2, 18, 18), (4, 20, 3), (5, 22, 23), (4, 13, 12), (2, 14, 12)] {
+            w[from] = jump(op, from, to);
+        }
+        w.push(0xBF81_0000);
+        let bytes: Vec<u8> = w.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let code = crate::decode::decode(&bytes).unwrap();
+        assert_eq!(code.len(), 25);
+        assert_eq!(code.iter().filter(|i| is_branch(i.name)).count(), 8);
+        let index: At = code.iter().enumerate().map(|(k, i)| (i.at, k)).collect();
+        let mut latches = 0;
+        for lo in 0..code.len() {
+            for hi in lo + 1..=code.len() {
+                let table = last_branches_to(&code, &index, lo, hi);
+                for k in lo..hi {
+                    let scan = (k..hi).rev().find(|&b| is_branch(code[b].name) && branch_target(&index, &code[b]) == Some(k));
+                    assert_eq!(Some(table[k - lo]).filter(|&b| b != usize::MAX && b >= k), scan, "instruction {k} in {lo}..{hi}");
+                    latches += scan.is_some() as u32;
+                }
+            }
+        }
+        assert!(latches > 100, "{latches}");
+    }
 }
 
 #[cfg(test)]
